@@ -93,7 +93,7 @@
       <button id="b-play" disabled>▶ Tinglash</button>
       <button id="b-next">Keyingi →</button>
     </div>
-    <p class="keys">Klaviatura: <kbd>Probel</kbd> — yozish/toʻxtatish, <kbd>P</kbd> — tinglash, <kbd>→</kbd> — keyingi, <kbd>←</kbd> — oldingi.
+    <p class="keys">Telefonda: ekranni qulflamang va boshqa ilovaga oʻtmang. Sahifa yopilib qolsa, havolani qayta oching — yozuvlar va anketa saqlanib qoladi.<br>Klaviatura: <kbd>Probel</kbd> — yozish/toʻxtatish, <kbd>P</kbd> — tinglash, <kbd>→</kbd> — keyingi, <kbd>←</kbd> — oldingi.
       Gapni tabiiy, odatdagidek oʻqing; rus soʻzlarini kundalik hayotda qanday aytsangiz, shunday ayting. Xato qilsangiz, qayta yozing.</p>
     <div class="row" style="margin-top:12px"><button id="b-finish">Yakunlash</button><span class="status" id="r-sync"></span></div>
   </section>
@@ -267,8 +267,31 @@ $("b-form").onclick = async () => {
   await putMeta(meta.speaker, { ...meta, idx });
   PROMPTS = promptsFor(SPK);
   try { await initAudio(); } catch (e) { return setMsg($("form-msg"), "Mikrofonga ruxsat berilmadi. Brauzer manzil satridagi mikrofon belgisidan ruxsat bering.", "bad"); }
-  $("s-form").classList.add("hidden"); $("s-test").classList.remove("hidden");
+  keepAwake();
+  $("s-form").classList.add("hidden");
+  if ((await keysWithPrefix(meta.speaker + "_")).length) {   // davom etish: sinov shart emas
+    $("s-rec").classList.remove("hidden"); show(); sync(true);
+  } else $("s-test").classList.remove("hidden");
 };
+// Qayta kirganda anketa avvalgi javoblar bilan to'ldiriladi
+(async () => {
+  if (!AUTO || !LINK_SPK) return;
+  const old = await getMeta(`spk${pad(LINK_SPK, 2)}`); if (!old) return;
+  for (const f of fields) if (old[f]) $(f).value = old[f];
+  $("consent").checked = !!old.consent;
+  const n = (await keysWithPrefix(old.speaker + "_")).length;
+  if (n) setMsg($("form-msg"), `Xush kelibsiz! Avvalgi ${n} ta yozuvingiz saqlangan. «Davom etish»ni bosing — toʻxtagan joydan davom etasiz.`, "good");
+})();
+// Telefonda ekran o'chib qolmasin (qo'llab-quvvatlasa)
+let wakeLock = null;
+async function keepAwake(){ try { if ("wakeLock" in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request("screen"); wakeLock.addEventListener("release", () => { wakeLock = null; }); } } catch (e) {} }
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && meta) { keepAwake(); if (ctx && ctx.state !== "running") ctx.resume().catch(() => {}); } });
+// Mikrofon uzilib qolgan bo'lsa (qo'ng'iroq, boshqa ilova), qayta ulanadi
+async function ensureAudio(){
+  const tr = stream && stream.getAudioTracks()[0];
+  if (!tr || tr.readyState === "ended") { try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {} stream = null; node = null; proc = null; await initAudio(); }
+  if (ctx.state !== "running") await ctx.resume().catch(() => {});
+}
 
 // ---------- 2. sinov ----------
 let testBuf;
@@ -302,6 +325,7 @@ async function show(){
 }
 async function toggleRec(){
   if (!recording) {
+    try { await ensureAudio(); } catch (e) { return setMsg($("r-msg"), "Mikrofonga ulanib boʻlmadi. Sahifani yangilang.", "bad"); }
     startRec();
     $("b-rec").innerHTML = '<span class="dot"></span>Toʻxtatish'; ["b-prev", "b-next", "b-play", "b-finish"].forEach(b => $(b).disabled = true);
     setMsg($("r-msg"), "Yozilmoqda… gapni oʻqing, soʻng toʻxtating.");
