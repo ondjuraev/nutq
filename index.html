@@ -156,28 +156,55 @@ async function keysWithPrefix(prefix){
 }
 
 // ---------- audio ----------
-let ctx, stream, source, proc, chunks = [], recording = false, peak = 0, nClip = 0, nTot = 0, recStart = 0, autoStop;
+let ctx, stream, source, proc, node, chunks = [], recording = false, peak = 0, nClip = 0, nTot = 0, recStart = 0, autoStop, pcmWaiter = null;
+// Ovoz alohida audio oqimida (AudioWorklet) yig'iladi: sahifa band bo'lsa ham (yuborish, saqlash) bo'laklar tushib qolmaydi.
+const WORKLET = `class Cap extends AudioWorkletProcessor {
+  constructor(){ super(); this.rec = false; this.buf = []; this.m = 0; this.cnt = 0;
+    this.port.onmessage = e => {
+      if (e.data === "start") { this.rec = true; this.buf = []; }
+      else if (e.data === "stop") { this.rec = false; let n = 0; for (const c of this.buf) n += c.length;
+        const out = new Float32Array(n); let o = 0; for (const c of this.buf) { out.set(c, o); o += c.length; }
+        this.buf = []; this.port.postMessage({ pcm: out }, [out.buffer]); } }; }
+  process(inputs){ const x = inputs[0] && inputs[0][0];
+    if (x) { if (this.rec) this.buf.push(x.slice(0));
+      for (let i = 0; i < x.length; i++) { const v = Math.abs(x[i]); if (v > this.m) this.m = v; }
+      if (++this.cnt >= 16) { this.port.postMessage({ level: this.m }); this.m = 0; this.cnt = 0; } }
+    return true; } }
+registerProcessor("cap", Cap);`;
+function showLevel(m){ const w = Math.min(100, Math.round(Math.sqrt(m) * 100)) + "%"; $("t-meter").style.width = w; $("r-meter").style.width = w; }
 async function initAudio(){
   if (stream) return;
   stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   ctx = new (window.AudioContext || window.webkitAudioContext)();
   source = ctx.createMediaStreamSource(stream);
+  if (ctx.audioWorklet) {
+    try {
+      await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" })));
+      node = new AudioWorkletNode(ctx, "cap", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+      node.port.onmessage = e => { if (e.data.level !== undefined) showLevel(e.data.level); else if (e.data.pcm && pcmWaiter) { pcmWaiter(e.data.pcm); pcmWaiter = null; } };
+      const mute = ctx.createGain(); mute.gain.value = 0;
+      source.connect(node); node.connect(mute); mute.connect(ctx.destination);
+      return;
+    } catch (e) { node = null; }
+  }
   proc = ctx.createScriptProcessor(4096, 1, 1);
   const mute = ctx.createGain(); mute.gain.value = 0;
   source.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
   proc.onaudioprocess = e => {
     const x = e.inputBuffer.getChannelData(0);
     let m = 0; for (let i = 0; i < x.length; i++) { const v = Math.abs(x[i]); if (v > m) m = v; }
-    const w = Math.min(100, Math.round(Math.sqrt(m) * 100)) + "%";
-    $("t-meter").style.width = w; $("r-meter").style.width = w;
-    if (recording) { chunks.push(new Float32Array(x)); if (m > peak) peak = m; nTot += x.length; for (let i = 0; i < x.length; i++) if (Math.abs(x[i]) >= 0.99) nClip++; }
+    showLevel(m);
+    if (recording) chunks.push(new Float32Array(x));
   };
 }
-function startRec(){ chunks = []; peak = 0; nClip = 0; nTot = 0; recording = true; recStart = performance.now(); if (ctx.state === "suspended") ctx.resume(); }
+function startRec(){ chunks = []; recording = true; recStart = performance.now(); if (ctx.state === "suspended") ctx.resume(); if (node) node.port.postMessage("start"); }
 async function stopRec(){
   recording = false;
-  const len = chunks.reduce((a, c) => a + c.length, 0);
-  const pcm = new Float32Array(len); let o = 0; for (const c of chunks) { pcm.set(c, o); o += c.length; }
+  let pcm;
+  if (node) pcm = await new Promise(res => { pcmWaiter = res; node.port.postMessage("stop"); });
+  else { const len = chunks.reduce((a, c) => a + c.length, 0); pcm = new Float32Array(len); let o = 0; for (const c of chunks) { pcm.set(c, o); o += c.length; } }
+  peak = 0; nClip = 0; nTot = pcm.length;
+  for (let i = 0; i < pcm.length; i++) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; if (a >= 0.99) nClip++; }
   const pcm16k = await resample(pcm, ctx.sampleRate, SR_OUT);
   // past yozuvni kuchaytirish: cho'qqi -6 dBFS gacha, ko'pi bilan 10 barobar (20 dB); hech qachon pasaytirmaydi
   let p16 = 0; for (let i = 0; i < pcm16k.length; i++) { const a = Math.abs(pcm16k[i]); if (a > p16) p16 = a; }
@@ -286,7 +313,9 @@ async function toggleRec(){
     const [m, c] = judge(r);
     if (c === "bad") { setMsg($("r-msg"), m, c); $("b-rec").textContent = "● Qayta yozish"; return; }
     const old = await getRec(key(p));
-    await putRec(key(p), { wav: r.wav, dur: r.dur, peak: r.peak, gain: r.gain, ts: new Date().toISOString(), attempts: (old ? old.attempts : 0) + 1, prompt: p.id });
+    const ts = new Date().toISOString();
+    await putRec(key(p), { wav: r.wav, dur: r.dur, peak: r.peak, gain: r.gain, ts, attempts: (old ? old.attempts : 0) + 1, prompt: p.id });
+    await putMeta("ver:" + key(p), ts);
     await show(); setMsg($("r-msg"), m, c);
     sync();
   }
@@ -378,11 +407,15 @@ async function sync(withSide){
       again = false; sent = 0; total = 0;
       const todo = [];
       for (const p of PROMPTS) {
-        const k = key(p), r = await getRec(k); if (!r) continue;
+        const k = key(p);
+        let ver = await getMeta("ver:" + k);
+        if (!ver) { const r = await getRec(k); if (!r) continue; ver = r.ts; }
         total++;
-        if ((await getMeta("sent:" + k)) === r.ts) sent++; else todo.push([k, r]);
+        if ((await getMeta("sent:" + k)) === ver) sent++; else todo.push(k);
       }
-      for (const [k, r] of todo) {
+      for (const k of todo) {
+        while (recording) await new Promise(r => setTimeout(r, 300));   // yozish paytida yubormaymiz
+        const r = await getRec(k); if (!r) continue;
         syncMsg(`Yuborilmoqda… ${sent} / ${total}`);
         await postFile(`${k}.wav`, r.wav);
         await putMeta("sent:" + k, r.ts); sent++;
