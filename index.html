@@ -95,16 +95,17 @@
     </div>
     <p class="keys">Klaviatura: <kbd>Probel</kbd> — yozish/toʻxtatish, <kbd>P</kbd> — tinglash, <kbd>→</kbd> — keyingi, <kbd>←</kbd> — oldingi.
       Gapni tabiiy, odatdagidek oʻqing; rus soʻzlarini kundalik hayotda qanday aytsangiz, shunday ayting. Xato qilsangiz, qayta yozing.</p>
-    <div class="row" style="margin-top:12px"><button id="b-finish">Yakunlash va yuklab olish</button><span class="status" id="r-save"></span></div>
+    <div class="row" style="margin-top:12px"><button id="b-finish">Yakunlash</button><span class="status" id="r-sync"></span></div>
   </section>
 
   <!-- 4. Yakun -->
   <section id="s-end" class="card hidden">
     <h2>4. Yozuvlarni topshirish</h2>
     <p id="e-sum"></p>
-    <div class="row"><button class="primary" id="b-zip">ZIP faylni yuklab olish</button><button id="b-back">Yozishga qaytish</button></div>
+    <p class="status" id="e-sync"></p>
+    <div class="row"><button id="b-back">Yozishga qaytish</button><button id="b-zip">Zaxira nusxa (ZIP)</button></div>
     <p class="status" id="e-msg"></p>
-    <p class="sub" style="margin-top:12px">ZIP faylni tashkilotchi bergan Google Drive papkasiga yuklang. Yuklab olgandan keyin ham yozuvlar shu brauzerda saqlanib qoladi.</p>
+    <p class="sub" style="margin-top:12px" id="e-note">Yozuvlar tashkilotchiga avtomatik yuboriladi. “Hammasi yuborildi” degan yozuv chiqqach, oynani yopishingiz mumkin. ZIP — zaxira nusxa: uni faqat tashkilotchi soʻrasa yuboring.</p>
   </section>
 </main>
 
@@ -229,7 +230,7 @@ $("b-test").onclick = async () => {
   const [m, c] = judge(r); setMsg($("test-msg"), c === "good" ? "Ovoz darajasi yaxshi. Tinglab koʻring." : m, c);
 };
 $("b-test-play").onclick = () => play(testBuf);
-$("b-test-ok").onclick = () => { $("s-test").classList.add("hidden"); $("s-rec").classList.remove("hidden"); show(); };
+$("b-test-ok").onclick = () => { $("s-test").classList.add("hidden"); $("s-rec").classList.remove("hidden"); show(); sync(true); };
 
 // ---------- 3. yozib olish ----------
 const key = p => `${meta.speaker}_${p.id}`;
@@ -264,6 +265,7 @@ async function toggleRec(){
     const old = await getRec(key(p));
     await putRec(key(p), { wav: r.wav, dur: r.dur, peak: r.peak, ts: new Date().toISOString(), attempts: (old ? old.attempts : 0) + 1, prompt: p.id });
     await show(); setMsg($("r-msg"), m, c);
+    sync();
   }
 }
 $("b-rec").onclick = toggleRec;
@@ -280,8 +282,9 @@ document.addEventListener("keydown", e => {
 $("b-finish").onclick = async () => {
   await refreshDone();
   const left = PROMPTS.length - doneSet.size;
-  $("e-sum").textContent = left ? `${doneSet.size} ta gap yozildi, ${left} ta qoldi. Hozir yuklab olishingiz yoki yozishga qaytishingiz mumkin.` : `Barcha ${PROMPTS.length} ta gap yozildi. Rahmat!`;
+  $("e-sum").textContent = left ? `${doneSet.size} ta gap yozildi, ${left} ta qoldi. Yozishga qaytib, davom ettirishingiz mumkin.` : `Barcha ${PROMPTS.length} ta gap yozildi. Rahmat!`;
   $("s-rec").classList.add("hidden"); $("s-end").classList.remove("hidden");
+  sync(true);
 };
 $("b-back").onclick = () => { $("s-end").classList.add("hidden"); $("s-rec").classList.remove("hidden"); show(); };
 
@@ -307,21 +310,71 @@ function makeZip(files){
   e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csize, true); e.setUint32(16, offset, true);
   return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: "application/zip" });
 }
-$("b-zip").onclick = async () => {
-  setMsg($("e-msg"), "Tayyorlanmoqda…");
-  const files = [], rows = ["file,prompt_id,category,text_mixed,duration_s,peak,attempts,recorded_at"];
+// metadata.csv va speaker.json (ZIP ham, avtomatik yuborish ham shundan foydalanadi)
+async function sideFiles(){
+  const rows = ["file,prompt_id,category,text_mixed,duration_s,peak,attempts,recorded_at"], wavs = [];
   for (const p of PROMPTS) {
     const r = await getRec(key(p)); if (!r) continue;
     const fn = `${key(p)}.wav`;
-    files.push({ name: `${meta.speaker}/${fn}`, data: r.wav });
+    wavs.push({ name: fn, data: r.wav });
     rows.push([fn, p.id, p.category, '"' + p.text_mixed.replace(/"/g, '""') + '"', r.dur.toFixed(3), r.peak.toFixed(3), r.attempts, r.ts].join(","));
   }
   const enc = new TextEncoder();
-  files.push({ name: `${meta.speaker}/metadata.csv`, data: enc.encode("﻿" + rows.join("\n")) });
-  files.push({ name: `${meta.speaker}/speaker.json`, data: enc.encode(JSON.stringify({ ...meta, n_recorded: rows.length - 1, user_agent: navigator.userAgent, input_sample_rate: ctx ? ctx.sampleRate : null }, null, 2)) });
+  return { wavs, side: [
+    { name: "metadata.csv", data: enc.encode("﻿" + rows.join("\n")) },
+    { name: "speaker.json", data: enc.encode(JSON.stringify({ ...meta, n_recorded: rows.length - 1, user_agent: navigator.userAgent, input_sample_rate: ctx ? ctx.sampleRate : null }, null, 2)) },
+  ] };
+}
+$("b-zip").onclick = async () => {
+  setMsg($("e-msg"), "Tayyorlanmoqda…");
+  const { wavs, side } = await sideFiles();
+  const files = [...wavs, ...side].map(f => ({ name: `${meta.speaker}/${f.name}`, data: f.data }));
   const a = document.createElement("a"); a.href = URL.createObjectURL(makeZip(files)); a.download = `${meta.speaker}_cs_uz_ru.zip`; a.click();
-  setMsg($("e-msg"), `${rows.length - 1} ta yozuv yuklab olindi.`, "good");
+  setMsg($("e-msg"), `${wavs.length} ta yozuv ZIP faylga saqlandi.`, "good");
 };
+
+// ---------- 5. avtomatik yuborish (Google Drive, Apps Script orqali) ----------
+const UPLOAD_URL = "https://script.google.com/macros/s/AKfycbz6ce9NN12ROoa9uNmvr6V6KCEW4R4JWpsj7-j4uyZFo5r-c0gSK0Wxsy6jXgcAU5S2/exec";
+const AUTO = /^https:\/\/script\.google\.com\//.test(UPLOAD_URL);
+if (!AUTO) { $("e-note").textContent = "ZIP faylni yuklab olib, tashkilotchiga yuboring. Yuklab olgandan keyin ham yozuvlar shu brauzerda saqlanib qoladi."; $("b-zip").classList.add("primary"); $("b-zip").textContent = "ZIP faylni yuklab olish"; }
+let syncing = false, again = false, again_side = false, retryT = null;
+function toB64(u8){ return new Promise(res => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(",")[1]); fr.readAsDataURL(new Blob([u8])); }); }
+async function postFile(name, data){
+  const body = JSON.stringify({ speaker: meta.speaker, name, data: await toB64(data) });
+  const r = await fetch(UPLOAD_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.err || "server");
+}
+function syncMsg(text, cls){ setMsg($("r-sync"), text, cls); setMsg($("e-sync"), text, cls); }
+async function sync(withSide){
+  if (!AUTO || !meta) return;
+  if (withSide) again_side = true;
+  if (syncing) { again = true; return; }
+  syncing = true; clearTimeout(retryT);
+  let sent = 0, total = 0;
+  try {
+    do {
+      again = false; sent = 0; total = 0;
+      const todo = [];
+      for (const p of PROMPTS) {
+        const k = key(p), r = await getRec(k); if (!r) continue;
+        total++;
+        if ((await getMeta("sent:" + k)) === r.ts) sent++; else todo.push([k, r]);
+      }
+      for (const [k, r] of todo) {
+        syncMsg(`Yuborilmoqda… ${sent} / ${total}`);
+        await postFile(`${k}.wav`, r.wav);
+        await putMeta("sent:" + k, r.ts); sent++;
+      }
+      if (again_side) { for (const f of (await sideFiles()).side) await postFile(f.name, f.data); again_side = false; }
+    } while (again);
+    syncMsg(total ? (sent === PROMPTS.length ? `Hammasi yuborildi: ${sent} / ${PROMPTS.length} ✓` : `Yuborildi: ${sent} / ${total} ✓`) : "", "good");
+  } catch (e) {
+    syncMsg(`Yuborib boʻlmadi (internet?). Yozuvlar saqlangan, qayta urinib koʻriladi… ${sent} / ${total}`, "warn");
+    retryT = setTimeout(sync, 20000);
+  } finally { syncing = false; }
+}
+window.addEventListener("online", () => sync());
 </script>
 </body>
 </html>
